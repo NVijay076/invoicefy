@@ -1,0 +1,191 @@
+// server/invoices/invoice.controller.js
+
+const Invoice = require('./invoice.model');
+const Client  = require('../clients/client.model');
+const { generatePDF } = require('../pdf-service/pdf.generator');
+
+const VALID_TEMPLATES = ['classic', 'minimal', 'bold'];
+
+const generateInvoiceNumber = () =>
+  `INV-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+
+// ✅ Updated: GST auto calculation added inside existing logic
+const calculateTotals = (items, taxPercent, discountPercent) => {
+  const subtotal = items.reduce((sum, item) => {
+    const qty  = Number(item.quantity)  || 0;
+    const unit = Number(item.unitPrice) || 0;
+    return sum + qty * unit;
+  }, 0);
+
+  const discountAmount = subtotal * (Number(discountPercent) || 0) / 100;
+  const taxable        = subtotal - discountAmount;
+
+  // GST auto calculation
+  const taxAmount      = taxable * (Number(taxPercent) || 0) / 100;
+  const total          = taxable + taxAmount;
+
+  return {
+    subtotal: Number(subtotal.toFixed(2)),
+    tax:      Number(taxAmount.toFixed(2)),
+    total:    Number(total.toFixed(2))
+  };
+};
+
+// ── CREATE ─────────────────────────────────────────────────────────────
+exports.createInvoice = async (req, res) => {
+  try {
+    const {
+      clientId,
+      items,
+      tax = 0,
+      discount = 0,
+      template = 'classic',
+      watermark = '',
+
+      // ✅ NEW FIELDS
+      invoiceDate,
+      yourGST,
+      clientGST,
+      bankDetails,
+      disclaimer
+    } = req.body;
+
+    const businessId = req.user.businessId;
+
+    if (!clientId || !Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'clientId and non-empty items are required'
+      });
+    }
+
+    const safeTemplate = VALID_TEMPLATES.includes(template) ? template : 'classic';
+
+    const client = await Client.findOne({ where: { id: clientId, businessId } });
+    if (!client) {
+      return res.status(404).json({
+        success: false,
+        message: 'Client not found for this business'
+      });
+    }
+
+    // ✅ Add HSN code safely inside items
+    const updatedItems = items.map(item => ({
+      ...item,
+      hsn: item.hsn || ''
+    }));
+
+    const totals = calculateTotals(updatedItems, tax, discount);
+
+    const invoice = await Invoice.create({
+      businessId,
+      clientId,
+      invoiceNumber: generateInvoiceNumber(),
+
+      // ✅ Added Fields (No structure change)
+      invoiceDate: invoiceDate || new Date().toISOString().slice(0, 10),
+      yourGST: (yourGST || '').trim(),
+      clientGST: (clientGST || client.gstNumber || '').trim(),
+      bankDetails: bankDetails && Object.values(bankDetails).some((val) => String(val || '').trim()) ? bankDetails : null,
+      disclaimer:
+        disclaimer ||
+        "Payment expected within 45 days from invoice date. Invoice will not be valid after 45 days.",
+
+      items: updatedItems,
+
+      subtotal: totals.subtotal,
+      tax: totals.tax,
+      discount,
+      total: totals.total,
+
+      status: 'Unpaid',
+      template: safeTemplate,
+      watermark: watermark.trim()
+    });
+
+    return res.status(201).json({ success: true, invoice });
+
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ── GET ONE ─────────────────────────────────────────────────────────────
+exports.getInvoice = async (req, res) => {
+  try {
+    const businessId = req.user.businessId;
+    const invoice = await Invoice.findOne({
+      where: { id: req.params.id, businessId }
+    });
+
+    if (!invoice) {
+      return res.status(404).json({ success: false, message: 'Invoice not found' });
+    }
+
+    const client = await Client.findOne({
+      where: { id: invoice.clientId, businessId }
+    });
+
+    return res.status(200).json({ success: true, invoice, client });
+
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ── UPDATE STATUS ──────────────────────────────────────────────────────
+exports.updateStatus = async (req, res) => {
+  try {
+    const businessId = req.user.businessId;
+    const { invoiceId, status } = req.body;
+
+    if (!invoiceId || !['Paid', 'Unpaid', 'Overdue'].includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'invoiceId and valid status are required'
+      });
+    }
+
+    const invoice = await Invoice.findOne({ where: { id: invoiceId, businessId } });
+    if (!invoice) {
+      return res.status(404).json({ success: false, message: 'Invoice not found' });
+    }
+
+    invoice.status = status;
+    await invoice.save();
+
+    return res.status(200).json({ success: true, invoice });
+
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ── DOWNLOAD PDF ───────────────────────────────────────────────────────
+exports.downloadInvoice = async (req, res) => {
+  try {
+    const businessId = req.user.businessId;
+    const invoiceId  = req.query.id;
+
+    const invoice = await Invoice.findOne({ where: { id: invoiceId, businessId } });
+
+    if (!invoice) {
+      return res.status(404).json({ success: false, message: 'Invoice not found' });
+    }
+
+    const client = await Client.findOne({
+      where: { id: invoice.clientId, businessId }
+    });
+
+    return generatePDF(
+      invoice,
+      client,
+      res,
+      invoice.template || 'classic',
+      invoice.watermark || ''
+    );
+
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
